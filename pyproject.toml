@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-bsseval"
+dynamic = ["version"]
+description = "BSS Eval metrics (SDR, ISR, SIR, SAR) for audio source separation in PyTorch, on GPU or CPU"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Aditya Arie Nugraha" }]
+keywords = ["audio", "source separation", "evaluation", "BSS Eval", "PyTorch"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Topic :: Scientific/Engineering",
+]
+requires-python = ">=3.9"
+dependencies = ["torch>=2.0", "numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+references = ["scipy", "mir_eval", "museval"]
+
+[project.urls]
+Repository = "https://github.com/aanugraha/torch-bsseval"
+Issues = "https://github.com/aanugraha/torch-bsseval/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "torch_bsseval.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+markers = ["large: cases that need a few GB of memory and take long on a CPU"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B023", "E731"]  # small functions that are used in the same turn of the loop
