@@ -54,6 +54,7 @@ def score(
     ----------
     reference, estimate : array or tensor
         The reference sources and the estimated sources, ``(n_src, n_samples, n_chan)``.
+        ``(n_src, n_samples)`` and ``(n_samples,)`` are read as mono.
         ``estimate`` can also be a dictionary of several estimates.  The result
         is then a dictionary with the same keys.  Each value is equal, within
         rounding errors, to the result of a separate call with that estimate.
@@ -73,8 +74,12 @@ def score(
     find_permutation : bool
         Search for the permutation of the estimated sources with the highest
         mean SIR.  The default is that of mir_eval: ``True`` for the whole
-        signal and ``False`` for frames.  In frames, the permutation can change
-        from frame to frame.
+        signal and ``False`` for frames.  With ``filters="per_frame"``, the
+        permutation can change from frame to frame.  With "whole_signal", there
+        is one permutation for all frames.  As in museval, the search then has
+        no effect if a frame contains a silent source, and the estimated
+        sources stay in the given order.  This does not apply to
+        ``same_as="matlab"``.
     filter_length : int
         Length of the distortion filters in taps, 512 in BSS Eval.
     diagonal_loading : float
@@ -88,7 +93,9 @@ def score(
         "matlab" and "mir_eval" select the defaults above.  "museval" selects
         "whole_signal", ``False`` and ``MUSEVAL_DIAGONAL_LOADING``.  This argument
         does not set ``frame_length`` or ``hop_length``.  It also selects the
-        rules for special cases:
+        rules for special cases.  By default, a source that is silent in the
+        whole signal is an error, and the scores are NaN in frames with a silent
+        source.  Differences from these defaults:
 
         - "matlab": silent sources are not an error, and 0 / 0 is NaN.  If
           several permutations are equally good, the first one in the order of
@@ -96,13 +103,14 @@ def score(
         - "mir_eval": if the signal has fewer than two frames, the whole signal
           is evaluated.  In frames with a silent source, the permutation is NaN.
     solver : {"auto", "levinson", "cholesky"}
-        The solver of the normal equations.  All solvers use iterative refinement
-        in float64 and agree within rounding errors, but their speed is different.
-        "levinson" uses the block-Toeplitz structure of the matrix (block
-        Levinson recursion and FFTs) and does not build the matrix.  "cholesky"
-        builds the matrix and computes its Cholesky factorization.  "levinson"
-        also changes to this method if the matrix is nearly singular.  "auto"
-        selects the solver from the size of the matrix.
+        The method for the normal equations.  It changes the speed, but in the
+        tests the scores up to 100 dB agree within 1e-8 dB, unless the matrix is
+        nearly singular.  "levinson" uses the block-Toeplitz structure of the
+        matrix (block Levinson recursion and FFTs) and does not build the
+        matrix.  "cholesky" builds the matrix and computes its Cholesky
+        factorization.  If the solution of "levinson" does not converge for a
+        matrix, "cholesky" is used for this matrix.  "auto" selects the method
+        from the size and the number of the matrices.
     device : torch.device or str, optional
         Default: the device of the first tensor.  For NumPy arrays, the default
         is the GPU if there is one.  The device must support float64.
@@ -169,7 +177,7 @@ def _mir_eval_frames(reference, window, hop):
     """Window and hop for the frames of mir_eval: the whole signal if it has fewer than two frames."""
     shape = np.shape(reference)
     length = shape[1] if len(shape) > 1 else shape[0]
-    return (window, hop) if (length - window + hop) // hop >= 2 else (np.inf, np.inf)
+    return (window, hop) if len(_frames(window, hop, length)) > 1 else (np.inf, np.inf)
 
 
 def to_tensor(x):
@@ -196,12 +204,15 @@ def _zero_unusable(e):
     return (e if bool(usable.all()) else torch.where(usable[..., None, None], e, 0.0)), usable
 
 
-def _as_3d(x, device):
+def as_3d(x, device):
+    """Signals as a float64 tensor (n_src, n_samples, n_chan).  Signals with one or two axes are mono."""
     x = to_tensor(x).to(device=device, dtype=torch.float64)
     if x.ndim == 1:
-        x = x[None, :, None]
-    elif x.ndim == 2:
+        x = x[None]
+    if x.ndim == 2:
         x = x[:, :, None]
+    if x.ndim != 3:
+        raise ValueError("the signals must have 1 to 3 dimensions: (n_src, n_samples, n_chan)")
     return x
 
 
@@ -276,13 +287,11 @@ def evaluate_signals(
     check_options(filter_length, solver)
     device = find_device(ref, est, device)
     many = isinstance(est, dict)  # several estimates of the same references: {name: estimate}
-    ests = {name: _as_3d(x, device) for name, x in (est if many else {None: est}).items()}
-    ref = _as_3d(ref, device)
+    ests = {name: as_3d(x, device) for name, x in (est if many else {None: est}).items()}
+    ref = as_3d(ref, device)
     if not ests:
         return {}
     for x in ests.values():
-        if ref.ndim > 3 or x.ndim > 3:
-            raise ValueError("the signals must have at most 3 dimensions: (n_src, n_samples, n_chan)")
         if ref.shape != x.shape:
             raise ValueError(
                 f"references {tuple(ref.shape)} and estimates {tuple(x.shape)} must have the same shape"
@@ -303,14 +312,11 @@ def evaluate_signals(
         silent = _silent(ref, frames) | np.stack([_silent(x, frames) for x in ests.values()])
 
     candidates = permutations(S, matlab) if find_permutation else np.arange(S)[None, :]
-    # Several estimates are stacked as additional estimated sources.  The matrix of the normal equations
-    # depends only on the references, so that each estimate only adds right-hand sides.
-    targets = [[m * S + i for m in range(len(ests)) for i in js] for js in matches(candidates)]
     table = _score_pairs(
         ref,
         torch.cat(list(ests.values())),
         [None if x else f for f, x in zip(frames, silent.all(axis=0))],
-        targets,
+        matches(candidates),
         filter_length,
         filter_per_frame,
         sources,
@@ -338,34 +344,44 @@ def _refuse_silent_sources(ref, ests):
 
 
 def _score_pairs(ref, est, frames, targets, L, filter_per_frame, sources, loading, solver, matlab):
-    """The scores of the estimated sources ``targets[j]`` for each reference source j.
+    """The scores of the estimated sources ``targets[j]`` of each estimate for each reference source j.
 
-    ref: (S, T, C), est: (Se, T, C).  Returns (frames, 4, S, Se), [frame, metric, reference, estimate].
-    Scores that are not computed are NaN, for example those of the frames that are None.
+    ref: (S, T, C), est: (Se, T, C), where Se = S * (number of estimates).  Returns (frames, 4, S, Se),
+    [frame, metric, reference, estimated source].  Scores that are not computed are NaN, for example those of
+    the frames that are None.
     """
     S, _, C = ref.shape
     Se = len(est)
     r, e = ref.transpose(1, 2), est.transpose(1, 2)  # (sources, C, T)
     table = r.new_full((len(frames), 4, S, Se), float("nan"))
     usable = torch.ones(Se, dtype=torch.bool, device=r.device)
-    filters = None
+    # a GPU evaluates all estimates together; on a CPU, one after the other is faster, because of the cache
+    step = S if r.device.type == "cpu" else Se
+    groups = [slice(i, i + step) for i in range(0, Se, step)]
+    targets = [[m + i for m in range(0, step, S) for i in js] for js in targets]
     if not filter_per_frame:  # one sample that is not finite affects the filters for all frames
         e, usable = _zero_unusable(e)
-        filters = distortion_filters(r[None], e[None], L, targets, solver, loading)
+        compute = distortion_filters(r[None], L, solver, loading)
+        filters = [compute(e[None, g], targets) for g in groups]
 
     by_length = {}  # frames of the same length are evaluated in batches
     for t, frame in enumerate(frames):
         if frame is not None:
             by_length.setdefault(frame[1] - frame[0], []).append(t)
     for length, chosen in by_length.items():
-        size = batch_size(S * C, Se * C, length, L, filter_per_frame)
+        size = batch_size(S * C, step * C, length, L, filter_per_frame, r.device)
         for i in range(0, len(chosen), size):
             batch = chosen[i : i + size]
             rb, eb = (torch.stack([x[..., slice(*frames[t])] for t in batch]) for x in (r, e))
             eb, usable_here = _zero_unusable(eb)
-            w = distortion_filters(rb, eb, L, targets, solver, loading) if filter_per_frame else filters
-            ratios = energy_ratios(rb, eb, w, targets, L, sources, matlab)
-            table[batch] = torch.where((usable & usable_here)[:, None, None, :], ratios, float("nan"))
+            if filter_per_frame:
+                compute = distortion_filters(rb, L, solver, loading)
+                filters = (compute(eb[:, g], targets) for g in groups)
+            ratios = [
+                energy_ratios(rb, eb[:, g], w, targets, L, sources, matlab) for g, w in zip(groups, filters)
+            ]
+            usable_here = (usable & usable_here)[:, None, None, :]
+            table[batch] = torch.where(usable_here, torch.cat(ratios, dim=3), float("nan"))
     return table
 
 

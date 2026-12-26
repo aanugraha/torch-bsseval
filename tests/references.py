@@ -9,8 +9,8 @@ References
 matlab     ``bss_eval_images.m`` and ``bss_eval_sources.m`` of BSS Eval 3.0 by
            Emmanuel Vincent (https://gitlab.inria.fr/bass-db/bss_eval), run in
            GNU Octave (or MATLAB with ``--engine matlab``).  The two files are
-           GPL and are not part of this repository: ``--matlab-dir`` is the
-           folder that holds them.  For a filter length other than 512, a
+           not part of this repository: ``--matlab-dir`` is the folder that
+           holds them.  For a filter length other than 512, a
            temporary copy is made in which the constant 512 is replaced.  For
            frames, the function is called on each frame without a silent
            source.  If there is only one frame, it is always called.

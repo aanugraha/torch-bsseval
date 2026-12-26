@@ -7,7 +7,7 @@ name = "torch-bsseval"
 dynamic = ["version"]
 description = "BSS Eval metrics (SDR, ISR, SIR, SAR) for audio source separation in PyTorch, on GPU or CPU"
 readme = "README.md"
-license = "MIT"
+license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [{ name = "Aditya Arie Nugraha" }]
 keywords = ["audio", "source separation", "evaluation", "BSS Eval", "PyTorch"]
@@ -48,6 +48,9 @@ skip-magic-trailing-comma = true
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B023", "E731"]  # small functions that are used in the same turn of the loop

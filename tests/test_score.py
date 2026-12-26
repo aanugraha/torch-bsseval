@@ -137,6 +137,8 @@ def test_evaluate_like_museval(options):
     )
     with pytest.raises(ValueError):
         bsseval.evaluate(ref, shorter, padding=False, **kw, **options)
+    mono = bsseval.evaluate(ref[:1, :, :1], est[:1, :, :1], **kw, **options)
+    assert_close(mono, bsseval.evaluate(ref[0, :, 0], est[0, :, 0], **kw, **options), 0)
 
 
 def test_errors(options):
@@ -145,6 +147,8 @@ def test_errors(options):
         bsseval.bss_eval_images(ref, est[:, :900], **options)
     with pytest.raises(ValueError):
         bsseval.bss_eval_images(ref[None], est[None], **options)
+    with pytest.raises(ValueError):
+        bsseval.score(1.0, 1.0, **options)
     with pytest.raises(ValueError):
         bsseval.bss_eval_images(ref, est, solver="qr", **{k: v for k, v in options.items() if k != "solver"})
     with pytest.raises(ValueError):
@@ -234,14 +238,8 @@ def test_frames_are_independent_evaluations(options):
 def test_frame_rule_is_the_one_of_museval():
     for length in (1, 7, 100, 1001):
         for window in (1, 3, 99.5, 100, 101, 1000, 5000, np.inf):
-            for hop in (1, 2.5, 50, 100, 333.3, 2000):
-                if window < length:
-                    assert evaluation._frames(window, hop, length) == cases.frames(window, hop, length)
-            assert (
-                evaluation._frames(window, np.inf, length) == cases.frames(window, np.inf, length)
-                if window >= length
-                else True
-            )
+            for hop in (1, 2.5, 50, 100, 333.3, 2000) if window < length else (np.inf,):
+                assert evaluation._frames(window, hop, length) == cases.frames(window, hop, length)
 
 
 def test_batches_of_frames_do_not_change_the_result(options, monkeypatch):
@@ -249,14 +247,28 @@ def test_batches_of_frames_do_not_change_the_result(options, monkeypatch):
     for framewise in (True, False):
         kw = dict(window=1000, hop=500, filters_len=32, framewise_filters=framewise, compute_permutation=True)
         together = bsseval.bss_eval(ref, est, **kw, **options)
-        monkeypatch.setattr(decomposition, "MAX_BATCH_BYTES", 1)
+        monkeypatch.setattr(decomposition, "_items_per_batch", lambda *_: 1)
         one_by_one = bsseval.bss_eval(ref, est, **kw, **options)
         monkeypatch.undo()
         assert np.isnan(together[0]).any()
         assert_close(together, one_by_one, 1e-10)
 
 
-# --- rules of the references for special cases ----------------------------
+def test_silent_frames_on_the_device(options):
+    """The silence test gives the same result for one frame and for many frames."""
+    ref, est = signals(n_src=2)
+    ref[0, 1000:2500] = 0  # frames in this range are silent, but the whole signal is not
+    x = torch.tensor(ref, device=options["device"])
+    n = x.shape[1]
+    assert evaluation._silent(x, [(0, n)]).tolist() == [False]
+    assert evaluation._silent(torch.zeros_like(x), [(0, n)]).tolist() == [True]
+    frames = [(0, 1000), (1000, 2500), (1200, 2000), (2499, 2501), (2500, n), (0, n)]
+    want = [bool((x[:, a:b].sum(dim=2) == 0).all(dim=1).any()) for a, b in frames]
+    assert want == [False, True, True, False, False, False]
+    assert evaluation._silent(x, frames).tolist() == want
+
+
+# --- rules of the three implementations for special cases -----------------
 def test_rules_of_mir_eval(options):
     # fewer than two frames: the whole signal is evaluated
     ref, est = signals()
@@ -290,6 +302,17 @@ def test_rules_of_mir_eval(options):
         out = f(ref, est, 1000, 1000, filter_length=32, **options)
         rows = [out[0], out[2], out[3], out[-1]]
         assert all(np.isnan(x).tolist() == [[False, True, False]] * 2 for x in rows)
+    with pytest.raises(ValueError, match="hop length"):
+        bsseval.bss_eval_images_framewise(ref, est, 1000, 0, **options)
+
+
+def test_search_with_a_silent_frame_as_in_museval(options):
+    """With one set of filters, a silent source in one frame makes the mean SIR of all permutations NaN."""
+    ref, est = signals()
+    settings = dict(frame_length=1000, same_as="museval", find_permutation=True, filter_length=32, **options)
+    assert bsseval.score(ref, est, **settings).permutation.tolist() == [1, 0]
+    ref[0, 1000:2000] = 0
+    assert bsseval.score(ref, est, **settings).permutation.tolist() == [0, 1]
 
 
 def test_rules_of_matlab(options):
@@ -525,6 +548,8 @@ def test_unusable_estimate_changes_no_other_result(solver, value, options, recwa
         assert all(np.isnan(x[0]) for x in out[:4])
         assert_close([x[1:] for x in out[:4]], [x[1:] for x in clean[:4]], 1e-10)
     frames = dict(options, frame_length=1000)
+    out = bsseval.score(ref, bad, filters="whole_signal", **frames)
+    assert all(np.isnan(x[0]).all() and np.isfinite(x[1]).all() for x in out[:4])
     clean, broken = bsseval.score(ref, est, **frames), ref.copy()
     broken[0, 100, 0] = np.inf  # in the first frame
     out = bsseval.score(broken, est, **frames)
@@ -550,9 +575,9 @@ def test_device_of_the_tensors_in_a_dictionary(monkeypatch):
     """Without ``device``, the tensors determine the device, also those in a dictionary."""
     ref, est = signals(shuffle=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    to_3d, devices = evaluation._as_3d, []
+    to_3d, devices = evaluation.as_3d, []
     monkeypatch.setattr(
-        evaluation, "_as_3d", lambda x, device: (devices.append(device.type), to_3d(x, device))[1]
+        evaluation, "as_3d", lambda x, device: (devices.append(device.type), to_3d(x, device))[1]
     )
     bsseval.score(ref, {"one": torch.tensor(est)}, filter_length=16)
     bsseval.evaluate(ref, torch.tensor(est))

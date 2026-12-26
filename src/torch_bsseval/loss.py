@@ -80,17 +80,17 @@ def bss_eval_loss(
 
     if find_permutation or not direct:
         candidates = permutations(S) if find_permutation else np.arange(S)[None, :]
-        targets, step = matches(candidates), batch_size(S * C, S * C, T, L, True)
+        targets, step = matches(candidates), batch_size(S * C, S * C, T, L, True, e.device)
         tables = []
         with torch.set_grad_enabled(torch.is_grad_enabled() and not direct):
             for x, y in zip(r.split(step), e.split(step)):
-                filters = distortion_filters(x, y, L, targets, solver, diagonal_loading)
+                filters = distortion_filters(x, L, solver, diagonal_loading)(y, targets)
                 tables.append(energy_ratios(x, y, filters, targets, L, sources))
             scores, permutation = best_permutation(torch.cat(tables), candidates)  # (4, S, B), (S, B)
         values = scores[index[metric]].T
         if direct:  # estimated sources in the order of the reference sources
-            index = torch.from_numpy(permutation.T.copy()).to(e.device)
-            e = e.gather(1, index[:, :, None, None].expand_as(e))
+            order = torch.from_numpy(permutation.T.copy()).to(e.device)
+            e = e.gather(1, order[:, :, None, None].expand_as(e))
     if direct:
         values = db(r.square().sum(dim=(2, 3)), (e - r).square().sum(dim=(2, 3)))
     loss = -values

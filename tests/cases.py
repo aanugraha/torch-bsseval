@@ -1,9 +1,10 @@
 """Test signals and test cases.
 
-The signals are made from integers only (integer noise and integer filters).
-In float64, sums of products of these integers have no rounding errors, so the
-signals are bitwise identical on all computers.  The SHA-256 hash of each pair
-of signals is stored with the reference results, and the tests check it.
+The signals of the test cases are made from integers only (integer noise and
+integer filters).  In float64, sums of products of these integers have no
+rounding errors, so the signals are bitwise identical on all computers.  The
+SHA-256 hash of each pair of signals is stored with the reference results, and
+the tests check it.
 
 A case is a dictionary:
 
@@ -34,8 +35,8 @@ import numpy as np
 INF = float("inf")
 TIGHT_TOL_DB = 1e-8
 #: Above this value, the error consists of rounding errors.  The stored results have no finite scores
-#: between 100 dB and this value.
-PERFECT_DB = 190.0
+#: between 110 dB and this value.
+PERFECT_DB = 150.0
 
 
 def _randint(rng, low, high, size):
@@ -65,6 +66,7 @@ def make_signals(
     est    "mixed"    filtered reference source + other sources + noise
            "perfect"  the references themselves
            "scaled"   three times the references
+           "close"    the references plus very little noise, for scores near 100 dB
            "noise"    integer noise, with its range set by the level of the references
            ("delayed", d)  the references delayed by d samples (d < 0: advanced), plus noise
     shuffle        the order of the estimates is different from that of the references
@@ -118,6 +120,8 @@ def make_signals(
         out = ref.copy()
     elif est == "scaled":
         out = 3 * ref
+    elif est == "close":
+        out = ref + noise(200000)
     elif est == "noise":
         out = noise(1)
     elif est[0] == "delayed":
@@ -233,6 +237,7 @@ _add("images/no_permutation_wrong_order", _sig(3, 2, 5000, seed=5), compute_perm
 _add("edge/perfect_estimate", _sig(2, 2, 4000, seed=1, est="perfect", shuffle=False))
 _add("edge/perfect_estimate_permuted", _sig(3, 1, 4000, seed=2, est="perfect"))
 _add("edge/scaled_estimate", _sig(2, 2, 4000, seed=3, est="scaled"))
+_add("edge/close_estimate", _sig(2, 2, 4000, seed=5, est="close"))
 _add("edge/noise_estimate", _sig(2, 2, 4000, seed=4, est="noise"))
 for d in (1, 511, 512, -1):
     _add(f"edge/delay_{d}", _sig(2, 1, 4000, seed=6, est=("delayed", d)))
@@ -478,16 +483,38 @@ for _i in range(40):
 BY_NAME = {c["name"]: c for c in CASES}
 
 
+def array_signals(n_chan, slope, n_src=2, n_smp=4000, seed=0):
+    """Sources in a room, recorded with an array of a few centimeters: (reference, estimate).
+
+    Far above 500 Hz, the spectrum of the sources decreases by about 6 * slope dB per
+    octave (16 kHz sample rate).
+    """
+    rng = np.random.default_rng(seed)
+    f = np.fft.rfftfreq(2 * n_smp, 1 / 16000)
+    ref = np.zeros((n_src, n_smp, n_chan))
+    for image in ref:
+        source = np.fft.rfft(rng.normal(size=2 * n_smp)) / (1 + (f / 500) ** slope)
+        for i in range(60):  # one plane wave for each reflection
+            delays = 0.001 + 0.0005 * i * rng.random() + rng.uniform(-1e-4, 1e-4, n_chan)  # s
+            wave = rng.normal() * 0.9**i * source[:, None] * np.exp(-2j * np.pi * f[:, None] * delays)
+            image += np.fft.irfft(wave, axis=0)[:n_smp]
+    ref /= np.abs(ref).max()
+    return ref, 0.9 * ref + 0.1 * ref[::-1] + 0.01 * np.abs(ref)
+
+
+def delayed(x, L):
+    """The channels of x (T, C) with delays of 0 .. L - 1 samples, (T + L - 1, C * L)."""
+    T, C = x.shape
+    out = np.zeros((T + L - 1, C, L))
+    for c in range(C):
+        for a in range(L):
+            out[a : a + T, c, a] = x[:, c]
+    return out.reshape(T + L - 1, C * L)
+
+
 def direct(ref, est, L, sources=False):
     """The metrics from their definitions, with projections from a dense least-squares solution."""
-    S, T, C = ref.shape
-
-    def delayed(x):  # (T + L - 1, C * L)
-        out = np.zeros((T + L - 1, C, L))
-        for c in range(C):
-            for a in range(L):
-                out[a : a + T, c, a] = x[:, c]
-        return out.reshape(T + L - 1, C * L)
+    S = len(ref)
 
     def project(A, y):
         A = A / np.linalg.norm(A, axis=0).clip(1e-300)
@@ -497,7 +524,7 @@ def direct(ref, est, L, sources=False):
         with np.errstate(divide="ignore"):
             return 10 * np.log10(np.sum(a**2) / np.sum(b**2))
 
-    own = [delayed(r) for r in ref]
+    own = [delayed(r, L) for r in ref]
     out = np.zeros((4, S))
     for j in range(S):
         s, e = (np.pad(x[j], ((0, L - 1), (0, 0))) for x in (ref, est))

@@ -5,19 +5,17 @@ import torch
 SUBSTITUTION_BLOCK = 2048  # block size of the triangular solves on a GPU
 
 
-def cholesky_inverse(c, shift=None):
+def cholesky_inverse(c, shift):
     """The inverse of the matrix of the normal equations from its Cholesky factor.
 
-    If ``shift`` is given, it is added to the diagonal of the matrix before the factorization.
-    Returns a function that applies the inverse to (B, L, k, M), and a mask of the matrices that are
-    positive definite.  If no matrix is positive definite, None replaces the function.
+    ``shift`` (B,) is added to the diagonals before the factorization.  Returns a function that applies
+    the inverses to (B, L, k, M), and a mask of the matrices that are positive definite.
     """
     B, k = c.shape[:2]
     L = (c.shape[-1] + 1) // 2
     n = k * L
     G = c.unfold(-1, L, 1).flip(-1).permute(0, 1, 3, 2, 4).reshape(B, n, n)  # G[k, a, l, b] = c[k, l, a - b]
-    if shift is not None:
-        G.diagonal(dim1=1, dim2=2).add_(shift[:, None])
+    G.diagonal(dim1=1, dim2=2).add_(shift[:, None])
     block = SUBSTITUTION_BLOCK if c.device.type == "cuda" else 0
     if B > 1 and block and n >= block:  # on a GPU, large matrices are factorized faster one at a time
         factors = [torch.linalg.cholesky_ex(G[i]) for i in range(B)]
@@ -26,9 +24,8 @@ def cholesky_inverse(c, shift=None):
     else:
         factor, info = torch.linalg.cholesky_ex(G)
     del G
-    valid = info == 0
-    if not bool(valid.any()):
-        return None, valid
+    # on a GPU, a failed factorization can give NaN without an error code; the diagonal then contains NaN
+    valid = (info == 0) & factor.diagonal(dim1=1, dim2=2).isfinite().all(dim=1)
     if not bool(valid.all()):
         factor = torch.where(valid[:, None, None], factor, torch.eye(n, dtype=c.dtype, device=c.device))
     solve = _factor_solve(factor, block)

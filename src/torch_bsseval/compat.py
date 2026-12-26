@@ -6,7 +6,7 @@ of ``score``.  The functions of ``mir_eval`` also have ``filter_length``.
 
 import torch
 
-from .evaluation import MUSEVAL_DIAGONAL_LOADING, evaluate_signals, find_device, score, to_tensor
+from .evaluation import MUSEVAL_DIAGONAL_LOADING, as_3d, evaluate_signals, find_device, score
 
 
 def bss_eval(
@@ -36,6 +36,8 @@ def bss_eval(
         Frame length and hop length in samples.  ``window=inf`` gives one frame.
     compute_permutation : bool
         Search for the permutation of the estimated sources with the highest mean SIR.
+        As in museval, the search has no effect without ``framewise_filters`` if a
+        frame contains a silent source.
     filters_len : int
         Length of the distortion filters in taps, 512 in BSS Eval.
     framewise_filters : bool
@@ -83,18 +85,17 @@ def evaluate(references, estimates, win=1 * 44100, hop=1 * 44100, mode="v4", pad
 
     Returns ``(sdr, isr, sir, sar)``, each of shape ``(n_src, n_frames)``.
     """
-    options["device"] = find_device(references, estimates, options.get("device"))
-    references = to_tensor(references)
+    device = options["device"] = find_device(references, estimates, options.get("device"))
+    many = isinstance(estimates, dict)  # several estimates of the same references
 
     def fit(x):
-        x = to_tensor(x)
-        if not padding:
-            return x
-        x = x[:, : references.shape[1]]
-        return torch.nn.functional.pad(x, (0, 0) * (x.ndim - 2) + (0, references.shape[1] - x.shape[1]))
+        x = as_3d(x, device)
+        missing = references.shape[1] - x.shape[1]  # if negative, pad truncates the signal
+        return torch.nn.functional.pad(x, (0, 0, 0, missing)) if padding else x
 
-    many = isinstance(estimates, dict)  # several estimates of the same references
-    estimates = {name: fit(x) for name, x in estimates.items()} if many else fit(estimates)
+    with torch.set_grad_enabled(bool(options.get("differentiable"))):
+        references = as_3d(references, device)
+        estimates = {name: fit(x) for name, x in estimates.items()} if many else fit(estimates)
     out = bss_eval(references, estimates, win, hop, False, 512, mode == "v3", False, **options)
     return {name: x[:4] for name, x in out.items()} if many else out[:4]
 
@@ -117,8 +118,9 @@ def bss_eval_sources(reference_sources, estimated_sources, compute_permutation=T
 
     These are the metrics of ``bss_eval_sources.m`` in BSS Eval 3.0: BSS Eval 3
     for sources, on the whole signal.  The two original functions accept only
-    mono signals.  This function also accepts multichannel signals and evaluates
-    them as ``museval.metrics.bss_eval_sources`` does.
+    mono signals.  This function also accepts multichannel signals.  With
+    ``diagonal_loading=MUSEVAL_DIAGONAL_LOADING``, the scores are those of
+    ``museval.metrics.bss_eval_sources``, without its frame axis.
 
     Returns ``(sdr, sir, sar, perm)``, each of shape ``(n_src,)``.
     """

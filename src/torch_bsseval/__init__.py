@@ -25,7 +25,7 @@ from .compat import (
 from .evaluation import MUSEVAL_DIAGONAL_LOADING, Result, score
 from .loss import BSSEvalLoss, bss_eval_loss
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "score",
     "Result",

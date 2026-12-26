@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import warnings
 
 import cases
 import numpy as np
@@ -11,8 +12,6 @@ import torch
 from helpers import assert_close, make_batch, signals
 
 import torch_bsseval as bsseval
-
-TOL = cases.TIGHT_TOL_DB
 
 
 # --- gradients ------------------------------------------------------------
@@ -130,7 +129,8 @@ def test_gradient_with_dependent_references(options):
     ref, est = signals(shuffle=False)
     ref[1, :, 1] = ref[1, :, 0]
     e = torch.tensor(est, requires_grad=True)
-    with pytest.warns(UserWarning):
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="torch_bsseval: the matrix")
         bsseval.bss_eval_loss(e[None], torch.tensor(ref)[None], "sir", filter_length=16).backward()
     assert torch.isfinite(e.grad).all() and e.grad.abs().sum() > 0
 
@@ -144,6 +144,12 @@ def test_differentiable_with_frames_and_permutation(options):
     assert_close([x.detach().cpu().numpy() for x in out[:4]] + [out[4]], plain, 1e-10)
     out[0].mean().backward()
     assert est.grad.shape == est.shape and torch.isfinite(est.grad).all() and est.grad.abs().sum() > 0
+    # evaluate, with float32 signals: ``differentiable`` decides, not the present state of autograd
+    short = est.detach().float()[:, :2500].requires_grad_()
+    with torch.no_grad():
+        sdr = bsseval.evaluate(ref, short, 1000, 800, differentiable=True, **options)[0]
+    sdr.mean().backward()
+    assert torch.isfinite(short.grad).all() and short.grad.abs().sum() > 0
 
 
 # --- training loss --------------------------------------------------------
@@ -233,6 +239,15 @@ def test_loss_gradients_match_finite_differences():
             sources,
             permutation,
         )
+
+
+@pytest.mark.parametrize("solver", ["levinson", "cholesky"])
+def test_second_derivatives_match_finite_differences(solver):
+    ref, est = (torch.tensor(x) for x in make_batch(n_items=1, n_smp=100))
+    inputs = [(x / x.abs().max()).requires_grad_() for x in (est, ref)]
+    for name, criteria in (("sdr", "images"), ("isr", "images"), ("sir", "images"), ("sar", "sources")):
+        f = lambda x, y: bsseval.bss_eval_loss(x, y, name, criteria=criteria, filter_length=3, solver=solver)
+        assert torch.autograd.gradgradcheck(f, inputs, atol=1e-4, rtol=1e-4, fast_mode=True)
 
 
 def test_loss_in_a_training_step(options):

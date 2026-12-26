@@ -10,10 +10,16 @@ import torch
 from helpers import assert_close, signals
 
 import torch_bsseval as bsseval
-from torch_bsseval import cholesky, evaluation, levinson
+from torch_bsseval import cholesky, levinson
 from torch_bsseval import solver as solvers
 
 TOL = cases.TIGHT_TOL_DB
+
+
+def solve(c, d, solver):
+    """The solution of the normal equations for given correlations, without signals."""
+    (solution,) = solvers.prepare([c], solver)
+    return solution(d)
 
 
 # --- options --------------------------------------------------------------
@@ -63,7 +69,7 @@ def test_fast_solvers(options):
     assert (
         bsseval.bss_eval_images(ref[:1], est[:1], filter_length=64, solver="levinson", **opt)[2][0] == np.inf
     )
-    # signals too small for float32
+    # signals of a very low level
     assert_close(
         bsseval.bss_eval_images(ref, est, filter_length=32, solver="cholesky", **opt),
         bsseval.bss_eval_images(1e-30 * ref, 1e-30 * est, filter_length=32, solver="levinson", **opt),
@@ -87,29 +93,14 @@ def test_substitution_in_blocks(options):
 def test_inverse_of_triangular_blocks(options):
     """Compare the inverse by matrix products, used on a GPU, with a triangular solve."""
     torch.manual_seed(0)
-    for dtype, tol in ((torch.float64, 1e-12), (torch.float32, 1e-4)):
-        for size in (1, 2, 16, 128):
-            T = torch.tril(torch.randn(2, 3, size, size, dtype=dtype, device=options["device"])) / size**0.5
-            T = T + 2 * torch.eye(size, dtype=dtype, device=options["device"])
-            eye = torch.eye(size, dtype=dtype, device=options["device"]).expand_as(T)
-            want = torch.linalg.solve_triangular(T, eye, upper=False)
-            got = cholesky._lower_inverse(T)
-            assert float((got - want).abs().max()) < tol
-            assert float(torch.triu(got, 1).abs().max()) == 0
-
-
-def test_silent_frames_on_the_device(options):
-    """The silence test gives the same result for one frame and for many frames."""
-    ref, est = signals(n_src=2)
-    ref[0, 1000:2500] = 0  # frames in this range are silent, but the whole signal is not
-    x = torch.tensor(ref, device=options["device"])
-    n = x.shape[1]
-    assert evaluation._silent(x, [(0, n)]).tolist() == [False]
-    assert evaluation._silent(torch.zeros_like(x), [(0, n)]).tolist() == [True]
-    frames = [(0, 1000), (1000, 2500), (1200, 2000), (2499, 2501), (2500, n), (0, n)]
-    want = [bool((x[:, a:b].sum(dim=2) == 0).all(dim=1).any()) for a, b in frames]
-    assert want == [False, True, True, False, False, False]
-    assert evaluation._silent(x, frames).tolist() == want
+    for size in (1, 2, 16, 128):
+        eye = torch.eye(size, dtype=torch.float64, device=options["device"])
+        T = torch.randn(2, 3, size, size, dtype=torch.float64, device=options["device"]).tril()
+        T = T / size**0.5 + 2 * eye
+        want = torch.linalg.solve_triangular(T, eye.expand_as(T), upper=False)
+        got = cholesky._lower_inverse(T)
+        assert float((got - want).abs().max()) < 1e-12
+        assert float(torch.triu(got, 1).abs().max()) == 0
 
 
 # --- references that are linearly dependent, or nearly so ------------------
@@ -117,8 +108,7 @@ def test_silent_frames_on_the_device(options):
 def test_zero_reference_channel(solver, options):
     """A zero channel does not change the projection on the other channels."""
     ref, est = signals(zero_channel=(1, 0), shuffle=False)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with pytest.warns(UserWarning, match="nearly singular"):
         out = bsseval.score(
             ref, est, filter_length=16, find_permutation=False, **dict(options, solver=solver)
         )
@@ -127,10 +117,7 @@ def test_zero_reference_channel(solver, options):
 
 @pytest.mark.parametrize("solver", ["cholesky", "levinson"])
 def test_dependent_reference_channels(solver, options):
-    """Copies and filtered copies give accurate scores, but signals with an empty band lose accuracy.
-
-    A warning is given if the refinement alone does not reach the accuracy of float64.
-    """
+    """Copies and filtered copies give accurate scores, but signals with an empty band lose accuracy."""
     opt = dict(options, solver=solver)
     ref, est = signals(shuffle=False)
     ref = ref / np.abs(ref).max()
@@ -146,10 +133,92 @@ def test_dependent_reference_channels(solver, options):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             out = bsseval.score(r, est, filter_length=32, find_permutation=False, **opt)
-        assert r is filtered or any("linearly dependent" in str(w.message) for w in caught)
+        assert bool(caught) == (r is not filtered) and all(
+            "nearly singular" in str(w.message) for w in caught
+        )
         want = cases.direct(r, est, 32)
         assert_close([out.sdr], [want[0]], 1e-9)
         assert_close(out[:4], want, tol)
+
+
+@pytest.mark.parametrize("solver", ["cholesky", "levinson"])
+@pytest.mark.parametrize("n_chan, filter_length", [(8, 32), (16, 16)])
+def test_microphone_arrays(n_chan, filter_length, solver, options):
+    """Low frequencies at close microphones: the errors are small, but the system is nearly singular."""
+    ref, est = cases.array_signals(n_chan, slope=5)
+    with pytest.warns(UserWarning, match="nearly singular"):
+        out = bsseval.score(ref, est, filter_length=filter_length, **dict(options, solver=solver))
+    assert_close(out[:4], cases.direct(ref, est, filter_length), 1e-4)
+
+
+@pytest.mark.parametrize("solver", ["cholesky", "levinson"])
+def test_warning_as_in_matlab(solver, options):
+    """The warning follows from the reciprocal condition number of the matrix."""
+    ref, est = signals(shuffle=False)
+    references = [cases.array_signals(n_chan, slope)[0][:, :3000] for n_chan in (2, 4) for slope in (0, 4, 6)]
+    for level in (1e-3, 1e-6, 1e-9):
+        difference, quiet = ref.copy(), ref.copy()
+        difference[0, :, 1] = difference[0, :, 0] + level * difference[0, :, 1]
+        quiet[1] *= level
+        references += [difference, quiet]
+    found = []
+    for r in references:
+        e = r + 0.1 * np.roll(r, 1, axis=1)
+        x = np.concatenate([cases.delayed(s, 16) for s in r], axis=1)
+        expected = 1 / np.linalg.cond(x.T @ x, 1) < np.finfo(float).eps
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            bsseval.score(r, e, filter_length=16, find_permutation=False, **dict(options, solver=solver))
+        assert bool(caught) == expected
+        found.append(expected)
+    assert 0 < sum(found) < len(found)
+
+
+@pytest.mark.parametrize("solver", ["cholesky", "levinson"])
+def test_warning_for_a_special_matrix(solver, options):
+    """The estimate of the condition number needs the vector with alternating signs for this matrix."""
+    ref, small = np.zeros((1, 1024, 4)), 2.0**-26
+    ref[0, 0, 0], ref[0, 512, 1:3], ref[0, 768, 3] = 1, 1, 1000
+    ref[0, 256, 1:3] = small, -small
+    with pytest.warns(UserWarning, match="nearly singular"):
+        bsseval.score(ref, ref + 0.1, filter_length=1, **dict(options, solver=solver))
+
+
+@pytest.mark.parametrize("solver", ["cholesky", "levinson"])
+@pytest.mark.parametrize("seed", range(4))
+def test_nearly_equal_reference_channels(seed, solver, options):
+    """Without a warning, the errors must be small."""
+    rng = np.random.default_rng(seed)
+    ref = rng.normal(size=(2, 1000, 2))
+    ref[0, :, 1] = ref[0, :, 0] + 1e-5 * ref[0, :, 1]
+    est = ref + 0.01 * ref[::-1] + 0.01 * rng.normal(size=ref.shape)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = bsseval.score(ref, est, filter_length=1, find_permutation=False, **dict(options, solver=solver))
+    assert_close(out[:4], cases.direct(ref, est, 1), 1e-4)
+
+
+@pytest.mark.parametrize("solver", ["cholesky", "levinson"])
+def test_estimate_without_target(solver, options):
+    """A projection that consists of rounding errors must not cause a warning."""
+    rng = np.random.default_rng(0)
+    ref = np.zeros((2, 2100, 2))
+    ref[0, :1000], ref[1, 1100:] = rng.normal(size=(2, 1000, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        est = ref * (1 + 0.1 * rng.normal(size=ref.shape))
+        out = bsseval.score(ref, est[::-1], filter_length=16, **dict(options, solver=solver))
+    assert out.permutation.tolist() == [1, 0]
+
+
+def test_estimates_converge_separately(options):
+    """An estimate that is not finite does not change the accuracy of the other estimates."""
+    ref, est = (torch.tensor(x)[None] for x in cases.array_signals(4, 6))
+    call = dict(filter_length=64, find_permutation=False, reduction="none", solver=options["solver"])
+    want = bsseval.bss_eval_loss(est, ref, "sar", **call)
+    est[0, 1, 100] = float("nan")
+    got = bsseval.bss_eval_loss(est, ref, "sar", **call)
+    assert bool(got[0, 1].isnan()) and float((got[0, 0] - want[0, 0]).abs()) <= 1e-9
 
 
 def test_all_shifts_fail_for_one_matrix(options, monkeypatch):
@@ -158,8 +227,8 @@ def test_all_shifts_fail_for_one_matrix(options, monkeypatch):
     c, d = c.to(options["device"]), torch.ones(2, 1, 2, 1, dtype=torch.float64, device=options["device"])
     for size in (solvers.MAX_FACTOR_BYTES, 1):
         monkeypatch.setattr(solvers, "MAX_FACTOR_BYTES", size)
-        with pytest.warns(UserWarning, match="linearly dependent"):
-            x = solvers.solve([(c, d)], "cholesky")[0]
+        with pytest.warns(UserWarning, match="nearly singular"):
+            x = solve(c, d, "cholesky")
         assert float((x[0].sum() - 1).abs()) <= 1e-9  # both equations: x0 + x1 = 1
         assert bool(x[1].isnan().all())
 
@@ -171,15 +240,16 @@ def test_only_the_difficult_frames_change_solver(options, monkeypatch):
         for t in (0, 1000, 3000)
     ]
     ref[1, 2000:3000, 1] = ref[1, 2000:3000, 0]
-    shapes = []
-    plain = solvers._shifted_solve
-    monkeypatch.setattr(solvers, "_shifted_solve", lambda c, d: (shapes.append(len(c)), plain(c, d))[1])
-    with pytest.warns(UserWarning):
-        out = bsseval.score(ref, est, frame_length=1000, filter_length=16, **dict(options, solver="levinson"))
-    assert shapes and max(shapes) == 1
+    sizes = []
+    plain = solvers.cholesky_inverse
+    monkeypatch.setattr(
+        solvers, "cholesky_inverse", lambda c, shift: (sizes.append(len(c)), plain(c, shift))[1]
+    )
+    out = bsseval.score(ref, est, frame_length=1000, filter_length=16, **dict(options, solver="levinson"))
+    assert sizes and max(sizes) == 1
     for t, want in zip((0, 1, 3), alone):
         assert_close([x[:, t] for x in out[:4]], want[:4], 1e-9)
-    assert_close([x[:, 2] for x in out[:4]], cases.direct(ref[:, 2000:3000], est[:, 2000:3000], 16), 1e-3)
+    assert_close([x[:, 2] for x in out[:4]], cases.direct(ref[:, 2000:3000], est[:, 2000:3000], 16), 1e-9)
 
 
 def test_gradient_that_is_harder_than_the_evaluation(options):
@@ -195,7 +265,7 @@ def test_gradient_that_is_harder_than_the_evaluation(options):
     )
     for solver in ("levinson", "cholesky"):
         d = torch.zeros_like(grad).requires_grad_(True)
-        solvers.solve([(c, d)], solver)[0].backward(grad)
+        solve(c, d, solver).backward(grad)
         want = torch.stack([grad[0] / (1 - rho), grad[1]])
         assert float(((d.grad - want).abs() / want.abs()).max()) <= 1e-7
 
@@ -293,18 +363,16 @@ def test_cholesky_factors_one_after_the_other(options, monkeypatch):
     assert_close(results[1], results[0], 1e-10)
 
 
-def test_equal_reference_channels_reach_the_last_solver(options):
-    """Exact zeros in the recursion must cause the warning, not an error."""
+def test_equal_reference_channels(options):
+    """Exact zeros in the recursion must not cause an error."""
     rng = np.random.default_rng(0)
     ref = np.repeat(rng.integers(-3, 4, size=(1, 256, 1)).astype(float), 2, axis=2)
     ref[:, :16] = ref[:, -16:] = 0
     options = dict(options, filter_length=4, find_permutation=False)
     est = rng.normal(size=ref.shape)
-    with pytest.warns(UserWarning, match="linearly dependent"):
-        want = bsseval.score(ref, est, **dict(options, solver="cholesky"))
-    with pytest.warns(UserWarning, match="linearly dependent"):
-        got = bsseval.score(ref, est, **dict(options, solver="levinson"))
-    assert_close(got[:4], want[:4], 1e-8)
+    for solver in ("cholesky", "levinson"):
+        got = bsseval.score(ref, est, **dict(options, solver=solver))
+        assert_close(got[:4], cases.direct(ref, est, 4), 1e-9)
 
 
 def test_dependent_channels_of_another_source(options, recwarn):
@@ -318,7 +386,7 @@ def test_dependent_channels_of_another_source(options, recwarn):
 
 
 def test_equal_reference_channels_with_one_tap(options):
-    """The refinement steps are zero at a wrong solution, and only the residual shows this error."""
+    """The recursion can give a very small number instead of the exact zero, and must not be used then."""
     rng = np.random.default_rng(0)
     ref = rng.integers(-3, 4, size=(3, 2, 256, 2)).astype(float)
     ref[1, :, :, 1] = ref[1, :, :, 0]
@@ -340,7 +408,7 @@ def test_equal_reference_channels_with_one_tap(options):
 
 
 def test_estimates_of_very_different_level(options):
-    """The correlations of the quiet estimate are too small for float32, so the solver must scale them."""
+    """The levels of the estimates and of the reference channels do not change the accuracy."""
     ref, est = signals(shuffle=False)
     ref, est = 1e-10 * ref, 1e-10 * est
     want = bsseval.score(ref, est, filter_length=16, find_permutation=False, **options)
@@ -359,6 +427,8 @@ def test_no_warning_on_ordinary_signals(options):
         warnings.simplefilter("error")
         for more in (dict(n_src=3), dict(n_chan=1), dict(est="perfect"), dict(est="noise")):
             bsseval.score(*signals(**more), filter_length=64, **options)
+        for scale in (-60, 0):  # the level of the signals does not change the condition number
+            bsseval.score(*signals(scale=scale), filter_length=64, **options)
 
 
 def test_gpu_equals_cpu(options):

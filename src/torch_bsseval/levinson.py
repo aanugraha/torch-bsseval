@@ -12,8 +12,11 @@ CPU_BATCH = 8  # up to this number of matrices, these steps are faster on a CPU 
 def levinson_inverses(matrices):
     """The inverses of block-Toeplitz matrices, without building these matrices.
 
-    The first set of matrices has the shape (B, K, K, 2L - 1).  Each other set (B * n, k, k, 2L - 1),
-    n = K / k, is arranged as B block-diagonal matrices, so that one recursion is sufficient for all sets.
+    The matrices must be scaled, so that their diagonal elements are between 0.5 and 2.
+
+    The first set of matrices has the shape (B, K, K, 2L - 1).  Each other set has the shape
+    (B * n, k, k, 2L - 1), with n = K / k.  It is arranged as B block-diagonal matrices, so that one
+    recursion is sufficient for all sets.
 
     The block Levinson recursion (Whittle, Wiggins and Robinson) gives the forward and backward
     prediction filters a and p.  Their normalized forms f and q are the first and the last block column
@@ -118,7 +121,10 @@ def _prediction_filters(c):
     a[1:] += product[: L - 1, :, k:, :k]
     p[: L - 1] += product[2:, :, :k, k:]
     factor, info = torch.linalg.cholesky_ex(v)
-    valid = (failed + info.abs() == 0).all(dim=0).to(c.device)
+    # the matrix is singular to working precision if an error covariance is as small as the rounding errors
+    pivots = factor.diagonal(dim1=2, dim2=3).square().amin(dim=2)
+    valid = (failed + info.abs() == 0) & (pivots > k * L * torch.finfo(c.dtype).eps)
+    valid = valid.all(dim=0).to(c.device)
     v_p, v_a = torch.where(valid[:, None, None], v.to(c.device), torch.eye(k, dtype=c.dtype, device=c.device))
     return a, p, v_a, v_p, valid
 

@@ -2,11 +2,19 @@
 
 import torch
 
-from .solver import solve
+from .solver import prepare
 
-#: Approximate limit in bytes for the largest arrays of a batch of frames or signal segments.  Use a
+#: Approximate limit in bytes for the largest arrays of a batch of frames or signal segments on a GPU.  Use a
 #: smaller value if the GPU runs out of memory.
-MAX_BATCH_BYTES = 2**31
+GPU_BATCH_BYTES = 2**31
+
+#: The same limit on a CPU, where smaller batches are faster, because of the cache.
+CPU_BATCH_BYTES = 2**27
+
+
+def _items_per_batch(bytes_per_item, device):
+    limit = CPU_BATCH_BYTES if device.type == "cpu" else GPU_BATCH_BYTES
+    return max(1, limit // bytes_per_item)
 
 
 def block_length(L):
@@ -14,11 +22,10 @@ def block_length(L):
     return max(1024, 1 << (8 * L - 1).bit_length())
 
 
-def batch_size(K, Ke, length, L, filters):
+def batch_size(K, Ke, length, L, filters, device):
     """Number of frames in a batch."""
-    return max(
-        1, int(MAX_BATCH_BYTES // (8 * (8 * (K + Ke) * (length + block_length(L)) + 48 * filters * K**2 * L)))
-    )
+    bytes_per_frame = 8 * (8 * (K + Ke) * (length + block_length(L)) + 48 * filters * K**2 * L)
+    return _items_per_batch(bytes_per_frame, device)
 
 
 def _segments(x, start, stop, size, hop):
@@ -30,85 +37,83 @@ def _segments(x, start, stop, size, hop):
 
 
 def _parts(n_smp, hop, bytes_per_segment, device):
-    """Ranges of segments that are processed in one batch.  On a CPU, smaller batches are faster."""
+    """Ranges of segments that are processed in one batch."""
     total = -(-n_smp // hop)
-    step = max(
-        1, int(min(MAX_BATCH_BYTES, 2**28 if device.type == "cpu" else MAX_BATCH_BYTES) // bytes_per_segment)
-    )
+    step = _items_per_batch(bytes_per_segment, device)
     return [(i, min(i + step, total)) for i in range(0, total, step)]
 
 
-def _correlations(r, e, L):
-    """Correlations of the reference channels with each other and with the estimates.
+def _matmul(a, b):
+    """a @ b.  On a CPU, PyTorch multiplies a batch of matrices much faster if they are contiguous."""
+    return a.resolve_conj().contiguous() @ b.resolve_conj().contiguous()
 
-    r: (B, K, T), e: (B, Ke, T).  Returns c (B, K, K, 2L - 1) and d (B, L, K, Ke):
 
-        c[k, l, t + L - 1] = sum_n r_k[n] r_l[n + t]
-        d[a, k, m] = sum_n r_k[n] e_m[n + a]
+def _correlations(r, y, L):
+    """Correlations of the channels r (B, K, T) with the channels y (B, M, T), for the lags -(L-1) .. L-1.
 
-    c is exactly symmetric: the value for (l, k, -t) is equal to the value for (k, l, t).
+    Returns c (B, K, M, 2L - 1), where c[k, m, t + L - 1] = sum_n r_k[n] y_m[n + t].
     """
     B, K, T = r.shape
-    # Each segment of the references is correlated with the signals from L - 1 samples before it to
-    # L - 1 samples after it.  The products are summed over the segments in the frequency domain.
+    # Each segment of r is correlated with y from L - 1 samples before it to L - 1 samples after it.  The
+    # products are summed over the segments in the frequency domain.
     N = block_length(L)
     hop = N - 2 * (L - 1)
-    y = torch.cat([r, e], dim=1)
     spectrum = 0.0
-    for i, stop in _parts(T, hop, 32 * B * (2 * K + e.shape[1]) * N, r.device):
-        around = _segments(
-            y, i * hop - (L - 1), (stop - 1) * hop + N - (L - 1), N, hop
-        )  # (B, K + Ke, segments, N)
-        inside = torch.nn.functional.pad(around[:, :K, :, L - 1 : L - 1 + hop], (L - 1, L - 1))
-        V = torch.fft.rfft(around).permute(0, 3, 2, 1)  # (B, F, segments, K + Ke)
-        U = torch.fft.rfft(inside).permute(0, 3, 2, 1)
-        spectrum = spectrum + U.mH @ V  # (B, F, K, K + Ke)
-    c = torch.fft.irfft(spectrum.permute(0, 2, 3, 1), n=N)  # (B, K, K + Ke, N)
-    d = c[:, :, K:, :L].permute(0, 3, 1, 2)
-    c = torch.cat([c[:, :, :K, N - L + 1 :], c[:, :, :K, :L]], dim=-1)
-    # as in the MATLAB code, the blocks above the diagonal are the transposed blocks below it
-    lower = torch.ones(K, K, dtype=torch.bool, device=r.device).tril()
-    c = torch.where(lower[..., None], c, c.transpose(1, 2).flip(-1))
-    k = torch.arange(K, device=r.device)
-    c[:, k, k, : L - 1] = c[:, k, k, L:].flip(-1)
-    return c, d
+    for i, stop in _parts(T, hop, 32 * B * (K + y.shape[1]) * N, r.device):
+        inside = torch.nn.functional.pad(_segments(r, i * hop, stop * hop, hop, hop), (L - 1, L - 1))
+        around = _segments(y, i * hop - (L - 1), (stop - 1) * hop + N - (L - 1), N, hop)
+        U, V = (torch.fft.rfft(x).permute(0, 3, 2, 1) for x in (inside, around))  # (B, F, segments, channels)
+        spectrum += _matmul(U.mH, V)  # (B, F, K, M)
+    c = torch.fft.irfft(spectrum.permute(0, 2, 3, 1), n=N)
+    return torch.cat([c[..., N - L + 1 :], c[..., :L]], dim=-1)
 
 
-def distortion_filters(r, e, L, targets, solver, loading):
-    """Spectra of the least-squares distortion filters.
+def distortion_filters(r, L, solver, loading):
+    """The computation of the least-squares distortion filters for the references r (B, S, C, T) of B frames.
 
-    r: (B, S, C, T) references of B frames, e: (B, Se, C, T) estimates.  Returns two results:
+    Returns a function of the estimates e (B, Se, C, T) and of ``targets``.  The computations that
+    depend only on the references are done once.  The function returns the spectra of two sets of filters:
 
     - (B, F, Se * C, S * C): the filters that project all estimates on all reference channels
     - for each reference j, (B, F, n * C, C): the filters that project the n estimates ``targets[j]``
       on this reference only
     """
     B, S, C, T = r.shape
-    c, d = _correlations(r.reshape(B, S * C, T), e.reshape(B, -1, T), L)
-    k = torch.arange(S * C, device=r.device)
-    power = c[:, k, k, L - 1]
-    # A zero channel gives zero rows in the matrix.  With a one on the diagonal, its filters are zero.
-    # This is the minimum-norm least-squares solution.
+    K = S * C
+    r = r.reshape(B, K, T)
+    c = _correlations(r, r, L)
+    # as in the MATLAB code, the blocks above the diagonal are the transposed blocks below it
+    lower = torch.ones(K, K, dtype=torch.bool, device=r.device).tril()
+    c = torch.where(lower[..., None], c, c.transpose(1, 2).flip(-1))
+    k = torch.arange(K, device=r.device)
+    c[:, k, k, : L - 1] = c[:, k, k, L:].flip(-1)
+    # A zero channel gives zero rows in the matrix.  With a positive number on the diagonal, its filters are
+    # zero.  This is the minimum-norm least-squares solution.  The number is so small that the matrix is still
+    # recognized as nearly singular, unless all channels are zero.
+    zero = c[:, k, k, L - 1] + loading == 0
     diagonal = torch.zeros_like(c)
-    diagonal[:, k, k, L - 1] = loading + (power + loading == 0).to(c.dtype)
+    diagonal[:, k, k, L - 1] = loading + zero.to(c.dtype) * torch.finfo(c.dtype).tiny
     c = c + diagonal
 
-    def spectra(w):
-        return torch.fft.rfft(w, n=block_length(L), dim=1).transpose(2, 3)
+    own = [slice(j * C, (j + 1) * C) for j in range(S)]
+    matrices = [c, torch.cat([c[:, x, x] for x in own])] if S > 1 else [c]
+    solve_every, *solve_own = prepare(matrices, solver)
 
-    systems = [(c, d)]
-    if S > 1:
-        own = [slice(j * C, (j + 1) * C) for j in range(S)]
-        columns = [[m * C + i for m in targets[j] for i in range(C)] for j in range(S)]
-        systems.append(
-            (
-                torch.cat([c[:, x, x] for x in own]),
-                torch.cat([d[:, :, x][..., y] for x, y in zip(own, columns)]),
-            )
-        )
-    every, *w = [spectra(x) for x in solve(systems, solver)]
-    # with one source, the two projections are identical, so that the SIR is exactly infinite
-    return every, list(w[0].chunk(S)) if w else [every]
+    def filters(e, targets):
+        d = _correlations(r, e.reshape(B, -1, T), L)[..., L - 1 :].permute(0, 3, 1, 2)
+        every = _spectra(solve_every(d), L)
+        if S == 1:  # the two projections are identical, so that the SIR is exactly infinite
+            return every, [every]
+        columns = [[m * C + i for m in js for i in range(C)] for js in targets]
+        d = torch.cat([d[:, :, i][..., m] for i, m in zip(own, columns)])
+        return every, list(_spectra(solve_own[0](d), L).chunk(S))
+
+    return filters
+
+
+def _spectra(w, L):
+    """The spectra (B, F, M, k) of the filters w (B, L, k, M)."""
+    return torch.fft.rfft(w, n=block_length(L), dim=1).transpose(2, 3)
 
 
 def energy_ratios(r, e, filters, targets, L, sources_version, matlab=False):
@@ -125,7 +130,7 @@ def energy_ratios(r, e, filters, targets, L, sources_version, matlab=False):
     hop = N - (L - 1)
 
     def project(w, X):  # (B, F, n * C, channels), (B, F, channels, segments) -> (B, n, C, segments, samples)
-        y = torch.fft.irfft((w @ X).permute(0, 2, 3, 1), n=N)[..., L - 1 :]
+        y = torch.fft.irfft(_matmul(w, X).permute(0, 2, 3, 1), n=N)[..., L - 1 :]
         return y.unflatten(1, (-1, C))
 
     def energy(x):  # (B, sources, C, segments, samples)
